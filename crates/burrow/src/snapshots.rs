@@ -74,7 +74,14 @@ pub fn save(snap: &Snapshot) -> std::io::Result<()> {
         }
     }
     let name = format!("{}-{}.snap", snap.letter.to_ascii_uppercase(), snap.taken);
-    std::fs::write(dir.join(name), snapshot::encode(snap))?;
+    // Under another name until it is whole, so that a crash or a full disk
+    // cannot leave half a snapshot in the list.
+    let unfinished = dir.join(format!("{name}.part"));
+    std::fs::write(&unfinished, snapshot::encode(snap))
+        .and_then(|()| std::fs::rename(&unfinished, dir.join(name)))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&unfinished);
+        })?;
     for old in list(snap.letter).into_iter().skip(KEEP) {
         let _ = std::fs::remove_file(old.path);
     }

@@ -60,13 +60,12 @@ pub enum Request {
     },
     /// Run the cleanup rules over a scan.
     Suggest(SharedScan),
-    /// Move items to the recycle bin; `bytes` is what they hold. Each is
-    /// checked against the safety policy once more, on the scan as it is at
-    /// that moment, before anything moves.
+    /// Move items to the recycle bin. Each is checked against the safety
+    /// policy once more, on the scan as it is at that moment, before
+    /// anything moves.
     Recycle {
         scan: SharedScan,
         items: Vec<Removal>,
-        bytes: u64,
     },
     OpenRecycleBin,
     OpenDiskCleanup,
@@ -99,17 +98,21 @@ pub enum Event {
         used_now: u64,
         changes: Vec<snapshot::Change>,
     },
+    /// The snapshot could not be read back.
+    CompareFailed(snapshots::Saved),
     Suggestions {
         generation: u64,
         list: Vec<cleanup::Suggestion>,
     },
-    /// What a recycle achieved. `bytes` is what was asked to go: the space
-    /// only comes back when the recycle bin is emptied. `refused` counts
-    /// items the last safety check turned away.
+    /// What a recycle achieved. `bytes` is what was sent: the space only
+    /// comes back when the recycle bin is emptied. `refused` counts items
+    /// the last safety check turned away, `changed` the duplicates that no
+    /// longer are.
     Recycled {
         result: shell::Recycled,
         bytes: u64,
         refused: usize,
+        changed: usize,
     },
     DupesFound {
         groups: Vec<dupes::Group>,
@@ -242,32 +245,17 @@ fn run(requests: Receiver<Request>, sink: Sink) {
                     sink.send(Event::Suggestions { generation, list });
                 }
             }
-            Request::Recycle { scan, items, bytes } => {
-                let asked = items.len();
-                let paths = cleared_for_removal(&scan, items);
-                let refused = asked - paths.len();
-                let result = shell::recycle(&paths);
+            Request::Recycle { scan, items } => {
+                let cleared = cleared_for_removal(&scan, items);
                 sink.send(Event::Recycled {
-                    result,
-                    bytes,
-                    refused,
+                    result: shell::recycle(&cleared.paths),
+                    bytes: cleared.bytes,
+                    refused: cleared.refused,
+                    changed: cleared.changed,
                 });
             }
             Request::ListSnapshots(letter) => sink.send(Event::Snapshots(snapshots::list(letter))),
-            Request::Compare { scan, saved } => {
-                let now = scan.read().ok().map(|s| {
-                    let used = s.drive.used();
-                    (snapshot::capture(&s.index, &s.tree, used, unix_now()), used)
-                });
-                if let (Some((now, used_now)), Some(then)) = (now, snapshots::load(&saved)) {
-                    let changes = snapshot::diff(&then, &now, 10 << 20);
-                    sink.send(Event::Compared {
-                        saved,
-                        used_now,
-                        changes,
-                    });
-                }
-            }
+            Request::Compare { scan, saved } => sink.send(compare(&scan, saved)),
             Request::OpenRecycleBin => {
                 if let Err(err) = shell::open_recycle_bin() {
                     sink.send(Event::Failed(err));
@@ -287,6 +275,23 @@ fn run(requests: Receiver<Request>, sink: Sink) {
                 Err(err) => sink.send(Event::Failed(err)),
             },
         }
+    }
+}
+
+/// Always an answer, whatever became of the snapshot: the window waits for
+/// one.
+fn compare(scan: &SharedScan, saved: snapshots::Saved) -> Event {
+    let now = scan.read().ok().map(|s| {
+        let used = s.drive.used();
+        (snapshot::capture(&s.index, &s.tree, used, unix_now()), used)
+    });
+    match (now, snapshots::load(&saved)) {
+        (Some((now, used_now)), Some(then)) => Event::Compared {
+            saved,
+            used_now,
+            changes: snapshot::diff(&then, &now, 10 << 20),
+        },
+        _ => Event::CompareFailed(saved),
     }
 }
 
@@ -386,30 +391,189 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// What makes something removable.
+#[derive(Debug, Clone)]
+pub enum Why {
+    /// The person picked it.
+    Picked,
+    /// The cleanup rule with this id named it, which may reach into
+    /// application data and Windows' temp folders — its own places there,
+    /// and no others.
+    Rule(&'static str),
+    /// It has the same contents as each of these, which stay.
+    CopyOf(Vec<String>),
+}
+
 /// One thing to move to the recycle bin.
 #[derive(Debug, Clone)]
 pub struct Removal {
     pub path: String,
-    /// Named by a reviewed cleanup path, which may reach into application
-    /// data and Windows' temp folders; everything else may not.
-    pub trusted: bool,
+    pub why: Why,
+}
+
+/// What the last gate let through, and what it did not.
+#[derive(Debug, Default)]
+struct Cleared {
+    paths: Vec<String>,
+    /// What those paths hold on disk.
+    bytes: u64,
+    refused: usize,
+    changed: usize,
 }
 
 /// The last gate. Every path is found again in the scan as it is now and
 /// put to the safety policy; whatever cannot be found, or is refused, stays
-/// where it is. Nothing the window got wrong can get past this.
-fn cleared_for_removal(scan: &SharedScan, items: Vec<Removal>) -> Vec<String> {
-    let Ok(scan) = scan.read() else {
-        return Vec::new();
+/// where it is. So does a duplicate whose contents have moved on. Nothing
+/// the window got wrong can get past this.
+fn cleared_for_removal(scan: &SharedScan, items: Vec<Removal>) -> Cleared {
+    let mut out = Cleared::default();
+    let asked = items.len();
+    let mut cleared: Vec<(Removal, u64)> = {
+        let Ok(scan) = scan.read() else {
+            out.refused = asked;
+            return out;
+        };
+        let profile = shell::profile_name();
+        let mut gate = cleanup::Gate::new(&scan.index, &scan.tree, now_filetime(), &profile);
+        items
+            .into_iter()
+            .filter(|item| shell::names_itself(&item.path))
+            .filter_map(|item| {
+                let rule = match item.why {
+                    Why::Rule(id) => Some(id),
+                    Why::Picked | Why::CopyOf(_) => None,
+                };
+                let node = gate.clear(&item.path, rule)?;
+                Some((item, scan.tree.totals(node).allocated))
+            })
+            .collect()
     };
-    let profile = shell::profile_name();
-    let policy = burrow_tree::safety::Policy::new(&scan.index, &scan.tree, &profile);
-    items
-        .into_iter()
-        .filter(|item| {
-            snapshot::find(&scan.index, &scan.tree, &item.path)
-                .is_some_and(|node| policy.may_remove(node, item.trusted))
+    cleared.retain(|(item, _)| !just_arrived(item));
+    out.refused = asked - cleared.len();
+
+    // Reading files takes a while, so no lock is held for it.
+    let copies: Vec<(String, Vec<String>)> = cleared
+        .iter()
+        .filter_map(|(item, _)| match &item.why {
+            Why::CopyOf(others) => Some((item.path.clone(), others.clone())),
+            _ => None,
         })
-        .map(|item| item.path)
-        .collect()
+        .collect();
+    let mut still = dupes::still_identical(&dupes::Disk, &copies).into_iter();
+    for (item, bytes) in cleared {
+        if matches!(item.why, Why::CopyOf(_)) && still.next() != Some(true) {
+            out.changed += 1;
+            continue;
+        }
+        out.bytes += bytes;
+        out.paths.push(item.path);
+    }
+    out
+}
+
+/// Whether a rule that waits named something put there only recently. The
+/// index knows when a file was modified, and unpacking or copying one
+/// brings an old date along.
+fn just_arrived(item: &Removal) -> bool {
+    let Why::Rule(id) = item.why else {
+        return false;
+    };
+    let settle = Duration::from_secs(cleanup::SETTLE_DAYS * 86_400);
+    cleanup::rule(id).is_some_and(|rule| rule.waits())
+        && shell::created(&item.path)
+            // A creation time in the future is as recent as they come.
+            .is_some_and(|at| at.elapsed().map_or(true, |age| age < settle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferret_core::testing::{dir, file, index_from_specs};
+    use ferret_core::ROOT_RECORD;
+
+    fn shared(index: Index) -> SharedScan {
+        let tree = Tree::build(&index);
+        Arc::new(RwLock::new(Scan {
+            letter: 'C',
+            index,
+            tree,
+            drive: Drive {
+                letter: 'C',
+                label: String::new(),
+                filesystem: "NTFS".into(),
+                total: 0,
+                free: 0,
+            },
+            seconds: 0.0,
+            generation: 1,
+            live: false,
+            changes: 0,
+        }))
+    }
+
+    #[test]
+    fn a_damaged_snapshot_is_answered_not_waited_for() {
+        let path = std::env::temp_dir().join(format!("burrow-test-{}.snap", std::process::id()));
+        std::fs::write(&path, b"FDSNAP01 and then nothing that makes sense").unwrap();
+        let saved = snapshots::Saved {
+            path: path.clone(),
+            taken: 1,
+            used: 1,
+        };
+        let answer = compare(&shared(index_from_specs(vec![])), saved.clone());
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(answer, Event::CompareFailed(s) if s == saved));
+        // Nor is one that has been pruned meanwhile.
+        let gone = compare(&shared(index_from_specs(vec![])), saved);
+        assert!(matches!(gone, Event::CompareFailed(_)));
+    }
+
+    #[test]
+    fn the_gate_counts_what_it_turns_away() {
+        let scan = shared(index_from_specs(vec![
+            dir(20, ROOT_RECORD, "BurrowTestNoSuchFolder"),
+            file(21, 20, "picked.txt").sized(4096),
+            file(22, 20, "copy.txt").sized(4096),
+            file(23, 20, "dotted.").sized(4096),
+            dir(24, ROOT_RECORD, "Windows"),
+            file(25, 24, "explorer.exe").sized(4096),
+        ]));
+        let item = |name: &str, why| Removal {
+            path: format!(r"C:\{name}"),
+            why,
+        };
+        let cleared = cleared_for_removal(
+            &scan,
+            vec![
+                item(r"BurrowTestNoSuchFolder\picked.txt", Why::Picked),
+                // On no disk, so no longer the same as anything.
+                item(
+                    r"BurrowTestNoSuchFolder\copy.txt",
+                    Why::CopyOf(vec![r"C:\BurrowTestNoSuchFolder\picked.txt".into()]),
+                ),
+                item(r"BurrowTestNoSuchFolder\dotted.", Why::Picked),
+                item(r"Windows\explorer.exe", Why::Rule("windows_temp")),
+            ],
+        );
+        assert_eq!(cleared.paths, [r"C:\BurrowTestNoSuchFolder\picked.txt"]);
+        assert_eq!(cleared.bytes, 4096);
+        assert_eq!((cleared.refused, cleared.changed), (2, 1));
+    }
+
+    #[test]
+    fn something_just_unpacked_into_temp_is_recent_whatever_its_date() {
+        let path = std::env::temp_dir().join(format!("burrow-test-{}.tmp", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let item = |why| Removal {
+            path: path.to_string_lossy().into_owned(),
+            why,
+        };
+        let verdicts = [
+            just_arrived(&item(Why::Rule("user_temp"))),
+            just_arrived(&item(Why::Rule("browser_cache"))),
+            just_arrived(&item(Why::Picked)),
+        ];
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(verdicts, [true, false, false]);
+    }
 }

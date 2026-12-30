@@ -22,7 +22,7 @@ use crate::shell::{self, Drive};
 use crate::snapshots;
 use crate::theme::{self, Theme, ROW_HEIGHT};
 use crate::treemap::{self, Layout, What};
-use crate::worker::{Event, Removal, Request, Scan, SharedScan, Worker};
+use crate::worker::{Event, Removal, Request, Scan, SharedScan, Why, Worker};
 
 enum Phase {
     Starting,
@@ -52,6 +52,8 @@ struct ChangesView {
     computed_for: Option<(u64, std::path::PathBuf)>,
     computing: bool,
     asked: Option<Instant>,
+    /// The last snapshot asked about could not be read.
+    failed: bool,
 }
 
 impl ChangesView {
@@ -63,7 +65,45 @@ impl ChangesView {
             computed_for: None,
             computing: false,
             asked: None,
+            failed: false,
         }
+    }
+
+    /// Compare with another snapshot from now on.
+    fn choose(&mut self, path: Option<std::path::PathBuf>) {
+        self.chosen = path;
+        self.result = None;
+        self.computed_for = None;
+        self.asked = None;
+        self.failed = false;
+    }
+
+    /// The list as it is on disk now. A choice that is no longer on it — the
+    /// oldest is pruned when a new one is saved — is made again.
+    fn listed(&mut self, saved: Vec<snapshots::Saved>, scanned_at: u64) {
+        let there = |path| saved.iter().any(|s| &s.path == path);
+        if !self.chosen.as_ref().is_some_and(there) {
+            // Compare with the last scan before this one; if this is the
+            // first, with this scan itself, which still shows what changed
+            // live since.
+            let before = saved
+                .iter()
+                .find(|s| s.taken + 60 < scanned_at)
+                .or(saved.first());
+            self.choose(before.map(|s| s.path.clone()));
+        }
+        self.saved = saved;
+    }
+
+    /// An answer came. One about a snapshot no longer chosen only ends the
+    /// wait.
+    fn answered(&mut self, about: snapshots::Saved, found: Option<(u64, Vec<snapshot::Change>)>) {
+        self.computing = false;
+        if self.chosen.as_ref() != Some(&about.path) {
+            return;
+        }
+        self.failed = found.is_none();
+        self.result = found.map(|(used_now, changes)| (about, used_now, changes));
     }
 }
 
@@ -539,27 +579,13 @@ impl DiskApp {
                     };
                 }
                 Event::Changed => self.after_change(),
-                Event::Snapshots(saved) => {
-                    if self.changes.chosen.is_none() {
-                        // Compare with the last scan before this one; if this is
-                        // the first, with this scan itself, which still shows what
-                        // changed live since.
-                        let before = saved
-                            .iter()
-                            .find(|s| s.taken + 60 < self.scanned_at)
-                            .or(saved.first());
-                        self.changes.chosen = before.map(|s| s.path.clone());
-                    }
-                    self.changes.saved = saved;
-                }
+                Event::Snapshots(saved) => self.changes.listed(saved, self.scanned_at),
                 Event::Compared {
                     saved,
                     used_now,
                     changes,
-                } => {
-                    self.changes.computing = false;
-                    self.changes.result = Some((saved, used_now, changes));
-                }
+                } => self.changes.answered(saved, Some((used_now, changes))),
+                Event::CompareFailed(saved) => self.changes.answered(saved, None),
                 Event::Suggestions { generation, list } => {
                     self.cleanup.computing = false;
                     self.cleanup.generation = Some(generation);
@@ -581,16 +607,13 @@ impl DiskApp {
                     result,
                     bytes,
                     refused,
+                    changed,
                 } => {
                     self.recycling = false;
                     // Whatever went is no longer a duplicate of anything.
-                    self.dupes
-                        .chosen
-                        .retain(|p| std::fs::symlink_metadata(p).is_ok());
+                    self.dupes.chosen.retain(|p| shell::exists(p));
                     for group in &mut self.dupes.groups {
-                        group
-                            .files
-                            .retain(|f| std::fs::symlink_metadata(&f.path).is_ok());
+                        group.files.retain(|f| shell::exists(&f.path));
                     }
                     self.dupes.groups.retain(|g| g.files.len() > 1);
                     self.dupes.relayout();
@@ -607,6 +630,10 @@ impl DiskApp {
                     if refused > 0 {
                         text.push(' ');
                         text.push_str(&self.lang.refused(refused));
+                    }
+                    if changed > 0 {
+                        text.push(' ');
+                        text.push_str(&self.lang.no_longer_copies(changed));
                     }
                     self.inform(text);
                 }
@@ -1649,13 +1676,7 @@ impl DiskApp {
                     .clicked()
                 {
                     actions.push(Action::Recycle {
-                        items: chosen
-                            .iter()
-                            .map(|f| Removal {
-                                path: f.path.clone(),
-                                trusted: false,
-                            })
-                            .collect(),
+                        items: copies_to_remove(&self.dupes.groups, &chosen),
                         bytes,
                         weighty: false,
                     });
@@ -1842,7 +1863,7 @@ impl DiskApp {
                     .iter()
                     .any(|s| s.rule.safety == cleanup::Safety::Careful);
                 actions.push(Action::Recycle {
-                    items: removal_items(scan, &chosen),
+                    items: removal_items(&chosen),
                     bytes: chosen_bytes,
                     weighty,
                 });
@@ -2101,7 +2122,6 @@ impl DiskApp {
                     self.worker.send(Request::Recycle {
                         scan,
                         items: confirm.items,
-                        bytes: confirm.bytes,
                     });
                 }
             }
@@ -2153,10 +2173,7 @@ impl DiskApp {
                 });
         });
         if chosen != self.changes.chosen {
-            self.changes.chosen = chosen;
-            self.changes.result = None;
-            self.changes.computed_for = None;
-            self.changes.asked = None;
+            self.changes.choose(chosen);
         }
 
         // Compare on the worker; again when the disk has moved on, but not
@@ -2184,6 +2201,10 @@ impl DiskApp {
             }
         }
 
+        if self.changes.failed {
+            ui.label(egui::RichText::new(words.snapshot_damaged).color(palette.danger));
+            return;
+        }
         let Some((saved, used_now, list)) = &self.changes.result else {
             waiting(ui, words.computing, "", None);
             return;
@@ -2325,32 +2346,37 @@ fn change_colour(palette: &theme::Palette, delta: i64) -> egui::Color32 {
     }
 }
 
-/// What to hand the recycle bin for a set of suggestions: a cache folder's
-/// contents, or the matched thing itself. Each carries whether its rule is
-/// one of the reviewed paths the safety policy lets further in.
-fn removal_items(scan: &Scan, chosen: &[&cleanup::Suggestion]) -> Vec<Removal> {
-    let tree = &scan.tree;
-    let mut items = Vec::new();
-    for suggestion in chosen {
-        let trusted = suggestion.rule.is_trusted();
-        let item = |node: NodeId| Removal {
-            path: tree.path(&scan.index, node),
-            trusted,
-        };
-        for &target in &suggestion.targets {
-            if !tree.contains(target) {
-                continue;
-            }
-            match suggestion.rule.mode {
-                cleanup::Mode::Contents => {
-                    items.extend(tree.children(target).iter().map(|c| item(*c)))
-                }
-                cleanup::Mode::Itself => items.push(item(target)),
-                cleanup::Mode::Info => {}
-            }
-        }
-    }
-    items
+/// What to hand the recycle bin for a set of suggestions. Each item names
+/// its rule, so the last check can see that it really is one of its places.
+fn removal_items(chosen: &[&cleanup::Suggestion]) -> Vec<Removal> {
+    chosen
+        .iter()
+        .flat_map(|s| {
+            s.items.iter().map(|path| Removal {
+                path: path.clone(),
+                why: Why::Rule(s.rule.id),
+            })
+        })
+        .collect()
+}
+
+/// The ticked copies, each with the copies of its group that stay.
+fn copies_to_remove(groups: &[dupes::Group], chosen: &[&dupes::Candidate]) -> Vec<Removal> {
+    let going: HashSet<&str> = chosen.iter().map(|f| f.path.as_str()).collect();
+    groups
+        .iter()
+        .flat_map(|group| {
+            let (go, stay): (Vec<_>, Vec<_>) = group
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .partition(|p| going.contains(p.as_str()));
+            go.into_iter().map(move |path| Removal {
+                path,
+                why: Why::CopyOf(stay.clone()),
+            })
+        })
+        .collect()
 }
 
 /* -------------------------------------------------------------------- *
@@ -2622,7 +2648,7 @@ fn node_menu(ui: &mut egui::Ui, lang: Lang, scan: &Scan, node: NodeId, actions: 
         actions.push(Action::Recycle {
             items: vec![Removal {
                 path,
-                trusted: false,
+                why: Why::Picked,
             }],
             bytes: scan.tree.totals(node).allocated,
             // A folder taken by hand can hold anything: ask twice.
@@ -2810,4 +2836,64 @@ fn centred(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
         ui.set_max_width(460.0);
         contents(ui);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(name: &str, taken: u64) -> snapshots::Saved {
+        snapshots::Saved {
+            path: name.into(),
+            taken,
+            used: 0,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_read_ends_the_wait() {
+        let mut view = ChangesView::new();
+        view.listed(vec![saved("new", 900), saved("old", 100)], 910);
+        assert_eq!(view.chosen, Some("old".into()));
+        view.computing = true;
+        view.answered(saved("old", 100), None);
+        assert!(view.failed && !view.computing);
+        // Another choice starts afresh, and a late answer about the first
+        // one does not land on it.
+        view.choose(Some("new".into()));
+        view.computing = true;
+        view.answered(saved("old", 100), None);
+        assert!(!view.failed && !view.computing);
+        view.answered(saved("new", 900), Some((5, Vec::new())));
+        assert!(view.result.is_some());
+    }
+
+    #[test]
+    fn a_pruned_snapshot_is_not_waited_for() {
+        let mut view = ChangesView::new();
+        view.listed(vec![saved("b", 200), saved("a", 100)], 210);
+        assert_eq!(view.chosen, Some("a".into()));
+        view.listed(vec![saved("c", 300), saved("b", 200)], 310);
+        assert_eq!(view.chosen, Some("b".into()));
+    }
+
+    #[test]
+    fn each_copy_goes_with_the_ones_that_stay() {
+        let copy = |path: &str| dupes::Candidate {
+            node: 0,
+            path: path.into(),
+            size: 1,
+            removable: true,
+        };
+        let groups = [dupes::Group {
+            size: 1,
+            files: vec![copy("a"), copy("b"), copy("c")],
+        }];
+        let chosen = [&groups[0].files[1], &groups[0].files[2]];
+        let items = copies_to_remove(&groups, &chosen);
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert!(matches!(&item.why, Why::CopyOf(stay) if stay == &["a"]));
+        }
+    }
 }

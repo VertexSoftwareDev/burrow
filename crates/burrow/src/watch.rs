@@ -132,9 +132,7 @@ fn apply(shared: &RwLock<Scan>, letter: char, batch: &[Change]) -> bool {
         batch
             .iter()
             .map(|change| {
-                // A folder's own size never changes by being touched; keep
-                // what the scan found.
-                if change.is_delete() || change.is_dir() {
+                if change.is_delete() {
                     return None;
                 }
                 let parent = scan.index.by_record(change.parent).map(|(p, _)| p)?;

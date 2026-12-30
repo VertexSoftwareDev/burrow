@@ -38,6 +38,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use ferret_core::Index;
 use rayon::prelude::*;
@@ -221,6 +222,39 @@ pub fn find(
     groups
 }
 
+/// Whether each `(copy, others)` still has a twin among its others.
+///
+/// A search can be an hour old by the time something is removed, and a file
+/// edited since is nobody's duplicate any more. So the bytes are compared
+/// once more, right before the removal. An "other" that is itself about to
+/// go does not count: something has to be left.
+pub fn still_identical(source: &dyn Source, copies: &[(String, Vec<String>)]) -> Vec<bool> {
+    let cancel = AtomicBool::new(false);
+    let counted = AtomicU64::new(0);
+    let read = |path: &str| source.whole(path, &counted, &cancel).ok();
+
+    let going: std::collections::HashSet<&str> = copies.iter().map(|(p, _)| p.as_str()).collect();
+    // Each kept file is read at most once, however many copies it answers for.
+    let kept: HashMap<&str, OnceLock<Option<Hash>>> = copies
+        .iter()
+        .flat_map(|(_, others)| others)
+        .filter(|p| !going.contains(p.as_str()))
+        .map(|p| (p.as_str(), OnceLock::new()))
+        .collect();
+    copies
+        .par_iter()
+        .map(|(copy, others)| {
+            let Some(hash) = read(copy) else {
+                return false;
+            };
+            others
+                .iter()
+                .filter_map(|o| kept.get_key_value(o.as_str()))
+                .any(|(path, slot)| *slot.get_or_init(|| read(path)) == Some(hash))
+        })
+        .collect()
+}
+
 /// Split a group by a key, keeping the sub-groups of two or more. Files
 /// whose key could not be computed are dropped.
 fn split_by(
@@ -245,7 +279,7 @@ pub struct Disk;
 
 impl Source for Disk {
     fn edges(&self, path: &str, size: u64) -> io::Result<Hash> {
-        let mut file = std::fs::File::open(path)?;
+        let mut file = std::fs::File::open(crate::exact_path(path))?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; EDGE as usize];
         if size <= 2 * EDGE {
@@ -263,7 +297,7 @@ impl Source for Disk {
     }
 
     fn whole(&self, path: &str, counted: &AtomicU64, cancel: &AtomicBool) -> io::Result<Hash> {
-        let mut file = std::fs::File::open(path)?;
+        let mut file = std::fs::File::open(crate::exact_path(path))?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 1 << 20];
         loop {
@@ -350,6 +384,34 @@ mod tests {
         assert_eq!(names(&groups[0]), ["a.iso", "b.iso", "c.iso"]);
         assert_eq!(groups[0].wasted(), 600_000);
         assert_eq!(names(&groups[1]), ["x.txt", "y.txt"]);
+    }
+
+    #[test]
+    fn a_copy_edited_since_the_search_is_no_longer_one() {
+        let source = Memory(Map::from([
+            ("kept".to_string(), vec![1u8; 900]),
+            ("same".to_string(), vec![1u8; 900]),
+            ("edited".to_string(), vec![2u8; 900]),
+        ]));
+        let ask = |copy: &str, others: &[&str]| {
+            (
+                copy.to_string(),
+                others.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        let copies = [
+            ask("same", &["kept"]),
+            ask("edited", &["kept"]),
+            ask("deleted", &["kept"]),
+        ];
+        assert_eq!(still_identical(&source, &copies), [true, false, false]);
+        // The kept copy is gone, or both are on their way out: neither goes.
+        assert_eq!(
+            still_identical(&source, &[ask("same", &["vanished"])]),
+            [false]
+        );
+        let both = [ask("same", &["kept"]), ask("kept", &["same"])];
+        assert_eq!(still_identical(&source, &both), [false, false]);
     }
 
     #[test]

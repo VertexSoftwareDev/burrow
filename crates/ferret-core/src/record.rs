@@ -328,32 +328,37 @@ pub struct StandardInfo {
 impl StandardInfo {
     /// Translate the DOS attribute bits into [`crate::mft`] entry flags.
     pub fn flags(&self) -> u16 {
-        let mut flags = 0u16;
-        if self.dos_attributes & DOS_HIDDEN != 0 {
-            flags |= crate::mft::IS_HIDDEN;
-        }
-        if self.dos_attributes & DOS_SYSTEM != 0 {
-            flags |= crate::mft::IS_SYSTEM;
-        }
-        if self.dos_attributes & DOS_READONLY != 0 {
-            flags |= crate::mft::IS_READONLY;
-        }
-        if self.dos_attributes & DOS_COMPRESSED != 0 {
-            flags |= crate::mft::IS_COMPRESSED;
-        }
-        if self.dos_attributes & DOS_SPARSE != 0 {
-            flags |= crate::mft::IS_SPARSE;
-        }
-        if self.dos_attributes & DOS_REPARSE != 0 {
-            flags |= crate::mft::IS_REPARSE;
-        }
-        // OneDrive and friends: the name is here, the bytes are in the cloud.
-        if self.dos_attributes & (DOS_OFFLINE | DOS_RECALL_ON_OPEN | DOS_RECALL_ON_DATA_ACCESS) != 0
-        {
-            flags |= crate::mft::IS_CLOUD;
-        }
-        flags
+        flags_from_attributes(self.dos_attributes)
     }
+}
+
+/// DOS attribute bits, as the MFT and the change journal both carry them,
+/// as [`crate::mft`] entry flags.
+pub fn flags_from_attributes(attributes: u32) -> u16 {
+    let mut flags = 0u16;
+    if attributes & DOS_HIDDEN != 0 {
+        flags |= crate::mft::IS_HIDDEN;
+    }
+    if attributes & DOS_SYSTEM != 0 {
+        flags |= crate::mft::IS_SYSTEM;
+    }
+    if attributes & DOS_READONLY != 0 {
+        flags |= crate::mft::IS_READONLY;
+    }
+    if attributes & DOS_COMPRESSED != 0 {
+        flags |= crate::mft::IS_COMPRESSED;
+    }
+    if attributes & DOS_SPARSE != 0 {
+        flags |= crate::mft::IS_SPARSE;
+    }
+    if attributes & DOS_REPARSE != 0 {
+        flags |= crate::mft::IS_REPARSE;
+    }
+    // OneDrive and friends: the name is here, the bytes are in the cloud.
+    if attributes & (DOS_OFFLINE | DOS_RECALL_ON_OPEN | DOS_RECALL_ON_DATA_ACCESS) != 0 {
+        flags |= crate::mft::IS_CLOUD;
+    }
+    flags
 }
 
 pub fn parse_standard_info(value: &[u8]) -> Option<StandardInfo> {

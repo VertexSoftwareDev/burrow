@@ -20,12 +20,12 @@
 //! Rules match on the tree, not on path strings: building a path for each of
 //! two million files would cost more than the whole scan.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ferret_core::Index;
 
 use crate::safety::Policy;
-use crate::{Kind, NodeId, Tree};
+use crate::{snapshot, Kind, NodeId, Tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Safety {
@@ -271,12 +271,27 @@ pub struct Suggestion {
     /// Matched files or folders; for [`Mode::Contents`], the folders whose
     /// contents would go.
     pub targets: Vec<NodeId>,
+    /// Paths of what would actually go: the targets, or what lies in them.
+    /// Paths and not nodes, because NTFS reuses a deleted file's record and
+    /// the node would then mean another file. Empty for [`Mode::Info`].
+    pub items: Vec<String>,
+    /// What the items hold; for [`Mode::Info`], the targets.
     pub bytes: u64,
     pub files: u32,
 }
 
 /// FILETIME ticks per day.
 const DAY: u64 = 864_000_000_000;
+
+/// How long a temporary file must have been left alone before it is offered.
+/// An installer that is still running keeps its files here too, and does not
+/// hold all of them open.
+pub const SETTLE_DAYS: u64 = 7;
+
+/// A rule by its id.
+pub fn rule(id: &str) -> Option<&'static Rule> {
+    RULES.iter().find(|r| r.id == id)
+}
 
 impl Rule {
     /// Whether the rule names exact, reviewed paths. Only such rules may
@@ -285,6 +300,18 @@ impl Rule {
     /// age could match anything, so they get no such trust.
     pub fn is_trusted(&self) -> bool {
         matches!(self.matcher, Matcher::Paths(_))
+    }
+
+    /// Whether this rule leaves recent things alone (see [`SETTLE_DAYS`]).
+    pub fn waits(&self) -> bool {
+        matches!(self.id, "user_temp" | "windows_temp")
+    }
+
+    /// Whether `node` has been left alone long enough for this rule. A time
+    /// that is not known counts as recent.
+    fn settled(&self, tree: &Tree, node: NodeId, now: u64) -> bool {
+        let newest = tree.totals(node).newest;
+        !self.waits() || (newest != 0 && newest < now.saturating_sub(SETTLE_DAYS * DAY))
     }
 
     /// Whether this rule may offer `node`. An explanation removes nothing,
@@ -344,9 +371,21 @@ pub fn suggest(index: &Index, tree: &Tree, now: u64, profile: &str) -> Vec<Sugge
         if targets.is_empty() {
             continue;
         }
+        if rule.mode != Mode::Info {
+            covered.extend(targets.iter().copied());
+        }
+        let going: Vec<NodeId> = match rule.mode {
+            Mode::Contents => targets
+                .iter()
+                .flat_map(|t| tree.children(*t))
+                .copied()
+                .filter(|n| rule.may_remove(&policy, *n) && rule.settled(tree, *n, now))
+                .collect(),
+            Mode::Itself | Mode::Info => targets.clone(),
+        };
         let mut bytes = 0u64;
         let mut files = 0u32;
-        for &t in &targets {
+        for &t in &going {
             let totals = tree.totals(t);
             bytes += totals.allocated;
             files += totals.files;
@@ -355,18 +394,77 @@ pub fn suggest(index: &Index, tree: &Tree, now: u64, profile: &str) -> Vec<Sugge
         if bytes < 1 << 20 {
             continue;
         }
-        if rule.mode != Mode::Info {
-            covered.extend(targets.iter().copied());
-        }
+        let items = match rule.mode {
+            Mode::Info => Vec::new(),
+            _ => going.iter().map(|n| tree.path(index, *n)).collect(),
+        };
         targets.sort_by_key(|t| std::cmp::Reverse(tree.totals(*t).allocated));
         out.push(Suggestion {
             rule,
             targets,
+            items,
             bytes,
             files,
         });
     }
     out
+}
+
+/// The last question before anything moves, asked by the worker about a path
+/// and the rule that named it.
+///
+/// A rule's word is not taken for it: that a removal came from "browser
+/// cache" opens AppData only if the path really is one of that rule's
+/// places. Whatever the window got wrong stops here.
+pub struct Gate<'a> {
+    index: &'a Index,
+    tree: &'a Tree,
+    policy: Policy<'a>,
+    now: u64,
+    places: HashMap<&'static str, HashSet<NodeId>>,
+}
+
+impl<'a> Gate<'a> {
+    pub fn new(index: &'a Index, tree: &'a Tree, now: u64, profile: &str) -> Self {
+        Self {
+            index,
+            tree,
+            policy: Policy::new(index, tree, profile),
+            now,
+            places: HashMap::new(),
+        }
+    }
+
+    /// The node at `path`, if it may go. `id` is the cleanup rule that named
+    /// it, or `None` for what the person picked by hand.
+    pub fn clear(&mut self, path: &str, id: Option<&str>) -> Option<NodeId> {
+        let node = snapshot::find_exact(self.index, self.tree, path)?;
+        let Some(id) = id else {
+            return self.policy.may_remove(node, false).then_some(node);
+        };
+        let rule = rule(id)?;
+        if let Matcher::Paths(patterns) = &rule.matcher {
+            let place = match rule.mode {
+                Mode::Contents => self.tree.parent(node)?,
+                Mode::Itself => node,
+                Mode::Info => return None,
+            };
+            let (index, tree) = (self.index, self.tree);
+            let places = self.places.entry(rule.id).or_insert_with(|| {
+                patterns
+                    .iter()
+                    .flat_map(|p| resolve(index, tree, p))
+                    .collect()
+            });
+            if !places.contains(&place) {
+                return None;
+            }
+        }
+        let may = rule.mode != Mode::Info
+            && rule.may_remove(&self.policy, node)
+            && rule.settled(self.tree, node, self.now);
+        may.then_some(node)
+    }
 }
 
 /// Every node a pattern names.
@@ -533,7 +631,7 @@ mod tests {
             dir(22, 21, "AppData"),
             dir(23, 22, "Local"),
             dir(24, 23, "Temp"),
-            file(25, 24, "junk.tmp").sized(10 << 20),
+            file(25, 24, "junk.tmp").sized(10 << 20).modified_at(old),
             dir(26, 21, "projects"),
             dir(27, 26, "web"),
             dir(28, 27, "node_modules"),
@@ -585,6 +683,90 @@ mod tests {
         assert_eq!(temp.rule.mode, Mode::Contents);
         assert_eq!(temp.rule.safety, Safety::Safe);
         assert_eq!(temp.files, 1);
+    }
+
+    #[test]
+    fn what_a_program_may_still_be_using_in_temp_is_left() {
+        let index = index_from_specs(vec![
+            dir(20, ROOT_RECORD, "Users"),
+            dir(21, 20, "pc"),
+            dir(22, 21, "AppData"),
+            dir(23, 22, "Local"),
+            dir(24, 23, "Temp"),
+            file(25, 24, "old.tmp")
+                .sized(2 << 20)
+                .modified_at(NOW - 30 * DAY),
+            file(26, 24, "fresh.tmp")
+                .sized(4 << 20)
+                .modified_at(NOW - DAY),
+            // An old folder with something new inside is in use.
+            dir(27, 24, "setup").modified_at(NOW - 30 * DAY),
+            file(28, 27, "part.cab")
+                .sized(8 << 20)
+                .modified_at(NOW - DAY),
+            file(29, 24, "undated.tmp").sized(16 << 20),
+            // Nor may a later rule pick it up instead.
+            dir(30, 24, "node_modules").modified_at(NOW - DAY),
+            file(31, 30, "a.js").sized(32 << 20).modified_at(NOW - DAY),
+        ]);
+        let tree = Tree::build(&index);
+        let s = suggest(&index, &tree, NOW, "pc");
+        let temp = found(&s, "user_temp").unwrap();
+        assert_eq!(temp.items, [r"C:\Users\pc\AppData\Local\Temp\old.tmp"]);
+        assert_eq!((temp.bytes, temp.files), (2 << 20, 1));
+        assert!(found(&s, "node_modules").is_none());
+
+        let mut gate = Gate::new(&index, &tree, NOW, "pc");
+        let mut asks = |name: &str| {
+            let path = format!(r"C:\Users\pc\AppData\Local\Temp\{name}");
+            gate.clear(&path, Some("user_temp")).is_some()
+        };
+        assert!(asks("old.tmp"));
+        assert!(!asks("fresh.tmp"));
+        assert!(!asks("setup"));
+    }
+
+    #[test]
+    fn a_rules_name_opens_only_that_rules_places() {
+        let old = NOW - 400 * DAY;
+        let index = index_from_specs(vec![
+            dir(20, ROOT_RECORD, "Windows"),
+            dir(21, 20, "System32"),
+            file(22, 21, "ntoskrnl.exe").sized(9 << 20).modified_at(old),
+            dir(23, 20, "Temp"),
+            file(24, 23, "junk.tmp").sized(9 << 20).modified_at(old),
+            dir(25, ROOT_RECORD, "$Recycle.Bin"),
+        ]);
+        let tree = Tree::build(&index);
+        let mut gate = Gate::new(&index, &tree, NOW, "pc");
+        let mut asks = |path: &str, id| gate.clear(path, id).is_some();
+        let temp = Some("windows_temp");
+        assert!(asks(r"C:\Windows\Temp\junk.tmp", temp));
+        for path in [
+            r"C:\Windows",
+            r"C:\Windows\Temp",
+            r"C:\Windows\System32",
+            r"C:\Windows\System32\ntoskrnl.exe",
+        ] {
+            assert!(!asks(path, temp), "{path}");
+        }
+        // Not by hand, not under another rule, a made-up one, or one that
+        // only explains.
+        assert!(!asks(r"C:\Windows\Temp\junk.tmp", None));
+        assert!(!asks(r"C:\Windows\Temp\junk.tmp", Some("browser_cache")));
+        assert!(!asks(r"C:\Windows\Temp\junk.tmp", Some("nonsense")));
+        assert!(!asks(r"C:\$Recycle.Bin", Some("recycle_bin")));
+    }
+
+    #[test]
+    fn everything_suggested_passes_the_gate() {
+        let (index, tree) = sample();
+        let mut gate = Gate::new(&index, &tree, NOW, "pc");
+        for s in suggest(&index, &tree, NOW, "pc") {
+            for item in &s.items {
+                assert!(gate.clear(item, Some(s.rule.id)).is_some(), "{item}");
+            }
+        }
     }
 
     #[test]

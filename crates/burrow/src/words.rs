@@ -41,6 +41,7 @@ pub struct Words {
     pub compare_with: &'static str,
     pub used_space_change: &'static str,
     pub no_changes: &'static str,
+    pub snapshot_damaged: &'static str,
     pub col_change: &'static str,
     pub col_then_now: &'static str,
 }
@@ -88,6 +89,7 @@ const TR: Words = Words {
     compare_with: "Karşılaştır:",
     used_space_change: "kullanılan alan",
     no_changes: "10 MB'tan büyük bir değişiklik yok.",
+    snapshot_damaged: "Bu kayıt okunamadı; dosyası bozulmuş ya da silinmiş. Listeden başka bir kayıt seçin.",
     col_change: "Değişim",
     col_then_now: "Önce → şimdi",
 };
@@ -135,6 +137,7 @@ const EN: Words = Words {
     compare_with: "Compare with:",
     used_space_change: "used space",
     no_changes: "No change larger than 10 MB.",
+    snapshot_damaged: "This record could not be read; its file is damaged or gone. Choose another from the list.",
     col_change: "Change",
     col_then_now: "Then → now",
 };
@@ -176,8 +179,8 @@ impl Lang {
     /// `(title, explanation)` for a cleanup rule.
     pub fn rule(self, id: &str) -> (&'static str, &'static str) {
         match (self, id) {
-            (Lang::Tr, "user_temp") => ("Geçici dosyalar", "Programların işi bitince bırakıp gittiği dosyalar (%TEMP%)."),
-            (Lang::Tr, "windows_temp") => ("Windows geçici dosyaları", "Windows'un ve kurulum programlarının geçici klasörü."),
+            (Lang::Tr, "user_temp") => ("Geçici dosyalar", "Programların işi bitince bırakıp gittiği dosyalar (%TEMP%). Son 7 günde değişenlere dokunulmaz."),
+            (Lang::Tr, "windows_temp") => ("Windows geçici dosyaları", "Windows'un ve kurulum programlarının geçici klasörü. Son 7 günde değişenlere dokunulmaz."),
             (Lang::Tr, "update_cache") => (
                 "Windows Update indirmeleri",
                 "Kurulmuş güncellemelerin indirme kopyaları. Gerekirse Windows yeniden indirir.",
@@ -199,8 +202,8 @@ impl Lang {
                 "hiberfil.sys silinmez, kapatılır. Hazırda bekletmeyi kullanmıyorsanız `powercfg /h off` bu alanı geri verir.",
             ),
             (Lang::Tr, "windows_old") => ("Önceki Windows kurulumu", "Windows.old en doğru şekilde Disk Temizleme ile kaldırılır."),
-            (Lang::En, "user_temp") => ("Temporary files", "Files programs leave behind when they are done (%TEMP%)."),
-            (Lang::En, "windows_temp") => ("Windows temporary files", "The temporary folder of Windows and installers."),
+            (Lang::En, "user_temp") => ("Temporary files", "Files programs leave behind when they are done (%TEMP%). Anything changed in the last 7 days is left alone."),
+            (Lang::En, "windows_temp") => ("Windows temporary files", "The temporary folder of Windows and installers. Anything changed in the last 7 days is left alone."),
             (Lang::En, "update_cache") => (
                 "Windows Update downloads",
                 "Download copies of updates already installed. Windows fetches them again if needed.",
@@ -255,6 +258,17 @@ impl Lang {
                 format!("{count} öğe güvenlik denetiminden geçmediği için yerinde bırakıldı.")
             }
             Lang::En => format!("{count} items were left in place by the safety check."),
+        }
+    }
+
+    pub fn no_longer_copies(self, count: usize) -> String {
+        match self {
+            Lang::Tr => {
+                format!("{count} dosya aramadan sonra değiştiği için yerinde bırakıldı; artık kopya değil.")
+            }
+            Lang::En => format!(
+                "{count} files were left in place: they changed since the search and are no longer copies."
+            ),
         }
     }
 

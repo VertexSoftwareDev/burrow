@@ -32,6 +32,17 @@ pub type NodeId = u32;
 
 const NONE: u32 = u32::MAX;
 
+/// `path` in the form Windows takes literally. Without the prefix it tidies
+/// a path first — `notes.` becomes `notes` — and so opens a different file
+/// from the one the index means.
+pub fn exact_path(path: &str) -> std::path::PathBuf {
+    if path.starts_with(r"\\") {
+        path.into()
+    } else {
+        format!(r"\\?\{path}").into()
+    }
+}
+
 /// What a file or folder adds up to.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Totals {

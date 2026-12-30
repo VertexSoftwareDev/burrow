@@ -291,24 +291,30 @@ impl Index {
         let changed = if change.is_delete() {
             self.mark_deleted(change.record)
         } else {
-            let mut flags = 0u16;
+            // Every attribute the scan reads, the journal carries too. A link
+            // that lost its flag here would look like an ordinary folder to
+            // whoever decides what may be deleted.
+            let mut flags = record::flags_from_attributes(change.attributes);
             if change.is_dir() {
                 flags |= IS_DIR;
             }
-            if change.is_hidden() {
-                flags |= IS_HIDDEN;
-            }
-            if change.is_system() {
-                flags |= IS_SYSTEM;
-            }
 
             // Without a stat, keep whatever size and time the entry already has
-            // rather than reporting a file as empty.
-            let previous = self.position_of(change.record).map(|p| self.entries[p]);
+            // rather than reporting a file as empty. A record NTFS has given to
+            // something else since says nothing about the new owner.
+            let previous = self
+                .position_of(change.record)
+                .map(|p| self.entries[p])
+                .filter(|e| !e.is_deleted() && e.is_dir() == change.is_dir());
             if let Some(entry) = previous {
                 // The journal does not know about link counts; keep what the
                 // scan found.
                 flags |= entry.flags & IS_HARDLINK;
+                // Nor is it sure to say that a placeholder is one. It stays
+                // one until something is stored for it here.
+                if flags & IS_REPARSE != 0 && stat.is_none_or(|s| s.allocated == 0) {
+                    flags |= entry.flags & IS_CLOUD;
+                }
             }
             let fallback = match previous {
                 Some(entry) => FileStat {
@@ -318,7 +324,16 @@ impl Index {
                 },
                 None => FileStat::default(),
             };
-            let stat = stat.unwrap_or(fallback);
+            let stat = match stat {
+                // A folder's size is its index, which only a scan can read;
+                // its time is as good as a file's.
+                Some(stat) if change.is_dir() => FileStat {
+                    modified: stat.modified,
+                    ..fallback
+                },
+                Some(stat) => stat,
+                None => fallback,
+            };
 
             self.upsert(
                 change.record,
@@ -1125,6 +1140,56 @@ pub mod test_support {
 mod tests {
     use super::test_support::{dir, file, index_from_names, index_from_specs};
     use super::*;
+
+    #[test]
+    fn a_live_change_keeps_links_and_placeholders_what_they_are() {
+        use super::test_support::{dir, file, index_from_specs};
+        let mut index = index_from_specs(vec![
+            dir(20, ROOT_RECORD, "link").with_flags(IS_REPARSE),
+            file(21, ROOT_RECORD, "cloud.bin").with_flags(IS_REPARSE | IS_CLOUD),
+        ]);
+        let touch = |record, name: &str, attributes| crate::journal::Change {
+            record,
+            parent: ROOT_RECORD,
+            name: name.into(),
+            reason: crate::journal::REASON_BASIC_INFO_CHANGE,
+            attributes,
+        };
+        index.apply_change(&touch(20, "link", 0x410), None);
+        index.apply_change(&touch(21, "cloud.bin", 0x400), None);
+        // Made after the scan: the journal is all there is to know it by.
+        index.apply_change(&touch(22, "new-link", 0x410), None);
+        assert!(index.entries()[0].is_reparse());
+        assert!(index.entries()[1].is_cloud());
+        assert!(index.entries()[2].is_reparse() && index.entries()[2].is_dir());
+    }
+
+    #[test]
+    fn a_folder_takes_its_time_from_a_live_change_but_not_its_size() {
+        use super::test_support::{dir, file, index_from_specs};
+        let mut index = index_from_specs(vec![
+            dir(20, ROOT_RECORD, "folder").sized(4096),
+            file(21, ROOT_RECORD, "gone.bin").sized(9 << 20),
+        ]);
+        let change = |record, name: &str| crate::journal::Change {
+            record,
+            parent: ROOT_RECORD,
+            name: name.into(),
+            reason: crate::journal::REASON_FILE_CREATE,
+            attributes: 0x10,
+        };
+        let stat = Some(FileStat {
+            size: 1,
+            allocated: 1,
+            modified: 77,
+        });
+        index.apply_change(&change(20, "folder"), stat);
+        // The file's record, reused for a folder.
+        index.apply_change(&change(21, "reused"), stat);
+        let [folder, reused] = [index.entries()[0], index.entries()[1]];
+        assert_eq!((folder.allocated, folder.modified), (4096, 77));
+        assert_eq!((reused.allocated, reused.modified), (0, 77));
+    }
 
     #[test]
     fn builds_a_full_path_up_to_the_root() {

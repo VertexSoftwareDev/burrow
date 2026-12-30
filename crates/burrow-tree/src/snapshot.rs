@@ -82,8 +82,27 @@ pub fn capture(index: &Index, tree: &Tree, used: u64, taken: u64) -> Snapshot {
     }
 }
 
-/// Find a folder by its path, walking down from the root.
+/// Find a file or folder by its path, walking down from the root. Case is
+/// ignored, as Windows does.
 pub fn find(index: &Index, tree: &Tree, path: &str) -> Option<NodeId> {
+    find_by(index, tree, path, |name, part| {
+        name.eq_ignore_ascii_case(part)
+    })
+}
+
+/// Like [`find`], but letter for letter. A folder can be case-sensitive
+/// (WSL makes them so) and hold both `Note.txt` and `note.txt`; whoever is
+/// about to delete one must not be told about the other.
+pub fn find_exact(index: &Index, tree: &Tree, path: &str) -> Option<NodeId> {
+    find_by(index, tree, path, |name, part| name == part)
+}
+
+fn find_by(
+    index: &Index,
+    tree: &Tree,
+    path: &str,
+    same: impl Fn(&str, &str) -> bool,
+) -> Option<NodeId> {
     let root = tree.path(index, tree.root());
     let rest = path
         .get(root.len()..)
@@ -93,7 +112,7 @@ pub fn find(index: &Index, tree: &Tree, path: &str) -> Option<NodeId> {
         node = *tree
             .children(node)
             .iter()
-            .find(|c| index.name(**c as usize).eq_ignore_ascii_case(part))?;
+            .find(|c| same(index.name(**c as usize), part))?;
     }
     Some(node)
 }
@@ -330,6 +349,19 @@ mod tests {
         assert_eq!(find(&index, &tree, r"C:\users\PC"), Some(1));
         assert_eq!(find(&index, &tree, r"C:\"), Some(tree.root()));
         assert_eq!(find(&index, &tree, r"C:\nope"), None);
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_are_told_apart() {
+        let index = index_from_specs(vec![
+            dir(20, ROOT_RECORD, "wsl"),
+            file(21, 20, "Note.txt").sized(10),
+            file(22, 20, "note.txt").sized(5 * MB),
+        ]);
+        let tree = Tree::build(&index);
+        assert_eq!(find_exact(&index, &tree, r"C:\wsl\Note.txt"), Some(1));
+        assert_eq!(find_exact(&index, &tree, r"C:\wsl\note.txt"), Some(2));
+        assert_eq!(find_exact(&index, &tree, r"C:\wsl\NOTE.txt"), None);
     }
 
     #[test]
